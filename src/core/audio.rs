@@ -1,11 +1,17 @@
 use std::pin::Pin;
 
-use reqwest::{Client, Error, header::{CONTENT_TYPE, HeaderMap, HeaderValue}};
 use bytes;
 use futures_util::StreamExt;
+use reqwest::{
+    Client, Error,
+    header::{CONTENT_TYPE, HeaderMap, HeaderValue},
+};
 use serde::Deserialize;
 
-use crate::utlis::{config::AppConfig, parser::{build_ssml, parse_speech_segments}};
+use crate::utlis::{
+    config::AppConfig,
+    parser::{build_ssml, parse_speech_segments},
+};
 
 #[derive(Clone)]
 pub struct Audio {
@@ -27,18 +33,33 @@ impl Audio {
         }
     }
 
-    pub async fn tts(&self, text: &str, voice: &str) -> Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>> {
+    pub async fn tts(
+        &self,
+        text: &str,
+        voice: &str,
+    ) -> Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>
+    {
         let config = AppConfig::global();
         let mut headers = HeaderMap::new();
-        headers.insert("Ocp-Apim-Subscription-Key", HeaderValue::from_str(&config.api_key).unwrap());
-        headers.insert("X-Microsoft-OutputFormat", HeaderValue::from_static("audio-16khz-128kbitrate-mono-mp3"));
+        headers.insert(
+            "Ocp-Apim-Subscription-Key",
+            HeaderValue::from_str(&config.api_key).unwrap(),
+        );
+        headers.insert(
+            "X-Microsoft-OutputFormat",
+            HeaderValue::from_static("raw-16khz-16bit-mono-pcm"),
+        );
         headers.insert("User-Agent", HeaderValue::from_static("voice-agent"));
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/ssml+xml"));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/ssml+xml"),
+        );
 
         let segments = parse_speech_segments(text);
         let ssml_body = build_ssml(&segments, voice);
 
-        let req = self.req_client
+        let req = self
+            .req_client
             .post(config.azure_audio_url.clone())
             .headers(headers)
             .body(ssml_body)

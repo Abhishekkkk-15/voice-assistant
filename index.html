@@ -2065,10 +2065,8 @@
     let synthFreqData = new Uint8Array(64);
     let smoothEnergy = 0;
     let animFrame = null;
-    let persistentAudio = null;
-    let audioSourceNode = null;
 
-    async function ensureAudioContext() {
+    function ensureAudioContext() {
         if (!audioCtx) {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
             audioCtx = new AudioContextClass();
@@ -2076,22 +2074,16 @@
             analyser.fftSize = 128; // 64 frequency bins
             analyser.smoothingTimeConstant = 0.68;
             freqData = new Uint8Array(analyser.frequencyBinCount);
-
-            persistentAudio = new Audio();
-            audioSourceNode = audioCtx.createMediaElementSource(persistentAudio);
-            audioSourceNode.connect(analyser);
-            audioSourceNode.connect(audioCtx.destination);
-
-            persistentAudio.onended = () => {
-                handleSentenceAudioEnded();
-            };
-            persistentAudio.onerror = (e) => {
-                console.error('persistentAudio playback error:', e);
-                handleSentenceAudioEnded();
-            };
         }
         if (audioCtx.state === 'suspended') {
-            await audioCtx.resume();
+            audioCtx.resume().catch(() => {
+                const resumeHandler = () => {
+                    if (audioCtx && audioCtx.state === 'suspended') {
+                        audioCtx.resume().catch(() => {});
+                    }
+                };
+                document.addEventListener('click', resumeHandler, { once: true });
+            });
         }
     }
 
@@ -2569,12 +2561,10 @@
 
     // --- WebSocket & Audio Streaming Pipeline ---
     let ws = null;
-    let currentSentenceChunks = [];
-    let audioQueue = [];
-    let isPlayingSentence = false;
     let isStreamCompleted = false;
-    let activeAudioUrl = null;
-    let streamDebounce = null;
+    let nextPlayTime = 0;
+    let leftoverByte = null;
+    let activeSources = [];
 
         // --- User Identity Handling ---
     function getUserId() {
@@ -2745,12 +2735,10 @@
                             showAiVoiceResponse(parsed.ai_response);
                             subtitle.innerText = '';
                         } else if (parsed.status === 'sentence_end') {
-                            enqueueCurrentSentence();
+                            // PCM chunks are scheduled immediately on arrival
                         } else if (parsed.status === 'audio_end') {
                             isStreamCompleted = true;
-                            if (currentSentenceChunks.length > 0) {
-                                enqueueCurrentSentence();
-                            } else if (!isPlayingSentence && audioQueue.length === 0) {
+                            if (activeSources.length === 0) {
                                 isAudioPlaying = false;
                                 scheduleAiVoiceVanish(2000);
                             }
@@ -2765,14 +2753,8 @@
                     } catch (_) {}
                 } else if (event.data instanceof ArrayBuffer) {
                     clearAiVoiceVanishTimer();
-                    currentSentenceChunks.push(event.data);
-                    clearTimeout(streamDebounce);
-                    streamDebounce = setTimeout(() => {
-                        if (currentSentenceChunks.length > 0) {
-                            console.warn('Fallback timer fired for pending audio chunks');
-                            enqueueCurrentSentence();
-                        }
-                    }, 3000);
+                    isStreamCompleted = false;
+                    playPcmChunk(event.data);
                 }
             };
 
@@ -3275,110 +3257,62 @@
         promptInput.value = '';
     }
 
-    function enqueueCurrentSentence() {
-        clearTimeout(streamDebounce);
-        if (!currentSentenceChunks || currentSentenceChunks.length === 0) return;
+    function playPcmChunk(arrayBuffer) {
+        ensureAudioContext();
+        let bytes = new Uint8Array(arrayBuffer);
 
-        let totalLength = 0;
-        for (const c of currentSentenceChunks) {
-            totalLength += (c.byteLength || c.size || 0);
+        if (leftoverByte !== null) {
+            const merged = new Uint8Array(bytes.length + 1);
+            merged[0] = leftoverByte;
+            merged.set(bytes, 1);
+            bytes = merged;
+            leftoverByte = null;
+        }
+        if (bytes.length % 2 !== 0) {
+            leftoverByte = bytes[bytes.length - 1];
+            bytes = bytes.subarray(0, bytes.length - 1);
+        }
+        if (bytes.length === 0) return;
+
+        const pcm16 = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
+        const audioBuffer = audioCtx.createBuffer(1, pcm16.length, 16000);
+        const channel = audioBuffer.getChannelData(0);
+        for (let i = 0; i < pcm16.length; i++) {
+            channel[i] = pcm16[i] / 32768.0;
         }
 
-        if (totalLength === 0) {
-            currentSentenceChunks = [];
-            return;
-        }
+        const source = audioCtx.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(analyser);
+        source.connect(audioCtx.destination);
 
-        const audioBlob = new Blob(currentSentenceChunks, { type: 'audio/mpeg' });
-        const audioUrl = URL.createObjectURL(audioBlob);
-        currentSentenceChunks = [];
-        audioQueue.push(audioUrl);
-        playNextSentenceInQueue();
-    }
+        const startAt = Math.max(audioCtx.currentTime + 0.02, nextPlayTime);
+        source.start(startAt);
+        nextPlayTime = startAt + audioBuffer.duration;
 
-    async function playNextSentenceInQueue() {
-        if (isPlayingSentence) {
-            return;
-        }
+        isAudioPlaying = true;
+        subtitle.innerText = '';
+        activeSources.push(source);
 
-        if (audioQueue.length === 0) {
-            if (isStreamCompleted) {
+        source.onended = () => {
+            activeSources = activeSources.filter(s => s !== source);
+            if (activeSources.length === 0 && isStreamCompleted) {
                 isAudioPlaying = false;
                 scheduleAiVoiceVanish(2000);
             }
-            return;
-        }
-
-        const nextUrl = audioQueue.shift();
-        if (!nextUrl) return;
-
-        await ensureAudioContext();
-        clearAiVoiceVanishTimer();
-
-        if (activeAudioUrl) {
-            URL.revokeObjectURL(activeAudioUrl);
-            activeAudioUrl = null;
-        }
-
-        activeAudioUrl = nextUrl;
-        isPlayingSentence = true;
-        isAudioPlaying = true;
-        subtitle.innerText = '';
-
-        persistentAudio.src = nextUrl;
-        persistentAudio.play().catch(e => {
-            console.warn('Playback error / autoplay blocked:', e);
-            subtitle.innerText = 'Click anywhere to enable audio playback.';
-            const resumeHandler = () => {
-                ensureAudioContext();
-                persistentAudio.play().catch(() => {});
-                document.removeEventListener('click', resumeHandler);
-            };
-            document.addEventListener('click', resumeHandler, { once: true });
-        });
-    }
-
-    function handleSentenceAudioEnded() {
-        isPlayingSentence = false;
-        if (activeAudioUrl) {
-            URL.revokeObjectURL(activeAudioUrl);
-            activeAudioUrl = null;
-        }
-
-        if (audioQueue.length > 0) {
-            playNextSentenceInQueue();
-        } else if (isStreamCompleted) {
-            isAudioPlaying = false;
-            scheduleAiVoiceVanish(2000);
-        } else {
-            isAudioPlaying = false;
-        }
+        };
     }
 
     function resetAudioQueue() {
-        clearTimeout(streamDebounce);
-        if (persistentAudio) {
-            persistentAudio.pause();
-            persistentAudio.currentTime = 0;
+        for (const source of activeSources) {
+            try { source.stop(); } catch (_) {}
+            try { source.disconnect(); } catch (_) {}
         }
-        if (activeAudioUrl) {
-            URL.revokeObjectURL(activeAudioUrl);
-            activeAudioUrl = null;
-        }
-        while (audioQueue.length > 0) {
-            const url = audioQueue.shift();
-            if (url) URL.revokeObjectURL(url);
-        }
-        currentSentenceChunks = [];
-        isPlayingSentence = false;
+        activeSources = [];
+        leftoverByte = null;
+        nextPlayTime = 0;
         isStreamCompleted = false;
         isAudioPlaying = false;
-    }
-
-    function playStreamedAudio(chunks) {
-        if (!chunks || chunks.length === 0) return;
-        currentSentenceChunks = chunks;
-        enqueueCurrentSentence();
     }
 
     connect();
