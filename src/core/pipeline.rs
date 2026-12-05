@@ -142,7 +142,7 @@ pub async fn run_conversation_session(
         }
     });
     let cloned_current_transcript: Arc<Mutex<String>> = Arc::clone(&current_transcript);
-
+    let mut is_user_speaking = false;
     while let Some(event) = inbound_rx.recv().await {
         match event {
             UserEvent::ChangeVoice(v) => {
@@ -210,16 +210,19 @@ pub async fn run_conversation_session(
                         }
                     }));
                 } else {
-                    let _ = audio_tx.send(bin.clone()).await;
+                    if is_user_speaking {
+                        let _ = audio_tx.send(bin.clone()).await;
+                    }
 
                     let events = vad.push_pcm16(&bin).unwrap_or_default();
                     // let current_transcript_vad_clone = Arc::clone(&current_transcript);
                     for event in events {
                         match event {
-                            VadEvent::SpeechStarted => {
+                            VadEvent::SpeechStarted(pre_speech_pcm) => {
                                 is_user_speaking = true;
                                 println!("🗣️ User started speaking (Barge-in)");
                                 cloned_current_transcript.lock().await.clear();
+                                let _ = audio_tx.send(pre_speech_pcm).await;
                                 if let Some(handle) = current_ai_turn.take() {
                                     println!(
                                         "🛑 Aborting current AI generation/TTS turn due to barge-in"
@@ -235,7 +238,8 @@ pub async fn run_conversation_session(
                                     })
                                     .await;
                             }
-                            VadEvent::SpeechEnded(wav_bytes) => {
+                            VadEvent::SpeechEnded(_wav_bytes) => {
+                                is_user_speaking = false;
                                 println!(
                                     "🤫 User finished speaking (~640ms pause), transcribing..."
                                 );

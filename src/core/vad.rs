@@ -18,8 +18,8 @@ pub enum VadState {
 
 #[derive(Debug, PartialEq)]
 pub enum VadEvent {
-    /// Fired the very first moment speech is detected (Barge-in: stop AI audio)
-    SpeechStarted,
+    /// Fired the very first moment speech is detected (Barge-in: stop AI audio), carrying pre-speech PCM16 bytes
+    SpeechStarted(Vec<u8>),
     /// Fired when user pauses long enough (Contains full 16kHz WAV file bytes!)
     SpeechEnded(Vec<u8>),
 }
@@ -116,7 +116,13 @@ impl VadDetector {
                             self.active_speech_samples.extend(pre);
                         }
 
-                        return Ok(Some(VadEvent::SpeechStarted));
+                        let mut pre_speech_pcm = Vec::with_capacity(self.active_speech_samples.len() * 2);
+                        for &s in &self.active_speech_samples {
+                            let sample_i16 = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                            pre_speech_pcm.extend_from_slice(&sample_i16.to_le_bytes());
+                        }
+
+                        return Ok(Some(VadEvent::SpeechStarted(pre_speech_pcm)));
                     }
                 } else {
                     self.consecutive_speech = 0;
