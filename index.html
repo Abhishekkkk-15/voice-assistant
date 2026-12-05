@@ -1290,12 +1290,6 @@
         </div>
 
         <div class="header-controls">
-            <!-- Connect Status Pill Button -->
-            <button id="statusPill" class="status-pill" onclick="toggleConnection()" title="Click to Connect / Disconnect">
-                <span class="status-dot"></span>
-                <span id="statusLabel">Disconnected</span>
-            </button>
-
             <!-- Three-Dot (Kebab) Menu Container -->
             <div class="menu-container">
                 <button id="menuToggleBtn" class="menu-btn" onclick="toggleHeaderMenu(event)" aria-label="More Options" title="More Options">
@@ -1388,7 +1382,7 @@
             <canvas id="ledCanvas" width="600" height="380"></canvas>
         </div>
         <div id="subtitle" class="subtitle-box muted">
-            Click "Disconnected" to connect or "✦ Sim Voice" to preview themes
+            Connecting to assistant...
         </div>
     </main>
 
@@ -1460,11 +1454,11 @@
     <footer>
         <div class="mode-toggle-wrapper">
             <div class="mode-toggle">
-                <button id="modePttBtn" class="mode-toggle-btn active" onclick="setVoiceMode('ptt')" title="Push to Talk mode (Hold/Click to speak)">
+                <button id="modePttBtn" class="mode-toggle-btn" onclick="setVoiceMode('ptt')" title="Push to Talk mode (Hold/Click to speak)">
                     <span class="pulse-indicator"></span>
                     <span>✋ Push to Talk</span>
                 </button>
-                <button id="modeVadBtn" class="mode-toggle-btn" onclick="setVoiceMode('vad')" title="Continuous hands-free speech detection (Silero VAD)">
+                <button id="modeVadBtn" class="mode-toggle-btn active vad" onclick="setVoiceMode('vad')" title="Continuous hands-free speech detection (Silero VAD)">
                     <span class="pulse-indicator"></span>
                     <span>🎙️ Continuous VAD</span>
                 </button>
@@ -2021,7 +2015,7 @@
             if (!isAudioPlaying) {
                 subtitle.innerText = ws && ws.readyState === WebSocket.OPEN
                     ? 'Ready. Type a message below.'
-                    : 'Click "Disconnected" to connect or "✦ Sim Voice" to preview themes';
+                    : 'Connecting to assistant...';
                 if (!ws || ws.readyState !== WebSocket.OPEN) subtitle.classList.add('muted');
             }
         }
@@ -2603,8 +2597,6 @@
         userIdInput.value = savedUserId;
     }
 
-    const statusPill = document.getElementById('statusPill');
-    const statusLabel = document.getElementById('statusLabel');
     const promptInput = document.getElementById('promptInput');
     const sendBtn = document.getElementById('sendBtn');
     const micBtn = document.getElementById('micBtn');
@@ -2703,16 +2695,13 @@
         }
     });
 
-    function toggleConnection() {
-        playMenuClickSound();
-        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-            disconnect();
-        } else {
-            connect();
-        }
-    }
+    let reconnectTimer = null;
 
     function connect() {
+        clearTimeout(reconnectTimer);
+        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+            return;
+        }
         const voiceSelect = document.getElementById('voiceSelect');
         const selectedVoice = voiceSelect ? voiceSelect.value : 'en-US-JennyMultilingualNeural';
         const userId = encodeURIComponent(getUserId());
@@ -2721,7 +2710,6 @@
         const base = `${protocol}//${window.location.host}/ws`;
         const url = `${base}?user_id=${userId}&voice=${encodeURIComponent(selectedVoice)}`;
 
-        statusLabel.innerText = 'Connecting...';
         subtitle.innerText = 'Connecting to assistant...';
 
         try {
@@ -2729,14 +2717,15 @@
             ws.binaryType = 'arraybuffer';
 
             ws.onopen = () => {
-                statusPill.classList.add('connected');
-                statusLabel.innerText = 'Connected';
                 promptInput.disabled = false;
                 sendBtn.disabled = false;
                 if (micBtn) micBtn.disabled = false;
                 subtitle.innerText = 'Ready. Type a message below.';
                 subtitle.classList.remove('muted');
                 promptInput.focus();
+                if (voiceMode === 'vad' && !isRecordingMic) {
+                    startMicrophone();
+                }
             };
 
             ws.onmessage = (event) => {
@@ -2802,20 +2791,15 @@
         }
     }
 
-    function disconnect() {
-        if (ws) ws.close();
-        disconnectCleanup();
-    }
-
     function disconnectCleanup() {
-        statusPill.classList.remove('connected');
-        statusLabel.innerText = 'Disconnected';
         promptInput.disabled = true;
         sendBtn.disabled = true;
         if (micBtn) micBtn.disabled = true;
-        subtitle.innerText = 'Disconnected. Click above to connect.';
+        subtitle.innerText = 'Disconnected. Reconnecting...';
         subtitle.classList.add('muted');
         resetAudioQueue();
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(connect, 2000);
     }
 
     
@@ -2940,7 +2924,7 @@
 
     let micSilenceTimer = null;
     let micMaxDurationTimer = null;
-    let voiceMode = 'ptt'; // 'ptt' | 'vad'
+    let voiceMode = 'vad'; // 'ptt' | 'vad'
 
     // Downsamples raw Float32Array channel buffer to 16kHz Int16Array PCM
     function downsampleTo16kInt16(inputBuffer, sourceSampleRate) {
@@ -3396,6 +3380,8 @@
         currentSentenceChunks = chunks;
         enqueueCurrentSentence();
     }
+
+    connect();
 </script>
 
 </body>
